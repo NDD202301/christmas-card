@@ -819,11 +819,14 @@
       }
 
       /* =====================================================================
-         3. WEB AUDIO SYNTHESIZED CHRISTMAS MUSIC BOX
+         3. WECHAT-FRIENDLY CHRISTMAS MUSIC BOX (PCM WAV <audio> + WEBAUDIO)
          ===================================================================== */
       class ChristmasMusicBox {
         constructor() {
           this.ctx = null;
+          this.audio = null;
+          this.wavUrl = null;
+          this.useWebAudioFallback = false;
           this.playing = false;
           this.timer = null;
           this.step = 0;
@@ -851,27 +854,120 @@
           this.chords = [55, 48, 57, 50, 59, 52, 57, 55];
         }
 
+        midiToFreq(midi) {
+          return 440 * Math.pow(2, (midi - 69) / 12);
+        }
+
+        // Render melody to an in-memory WAV <audio> element so iOS/WeChat plays via media channel
+        prepareAudioElement() {
+          if (this.audio) return this.audio;
+          try {
+            const sampleRate = 22050;
+            const beatSec = 0.42;
+            let totalBeats = 0;
+            for (let i = 0; i < this.notes.length; i++) {
+              totalBeats += this.notes[i][1];
+            }
+            const totalSamples = Math.ceil((totalBeats * beatSec + 1.6) * sampleRate);
+            const mix = new Float32Array(totalSamples);
+
+            const addBellSample = (startSec, freq, amp, decayRate) => {
+              if (freq <= 0) return;
+              const startIdx = Math.floor(startSec * sampleRate);
+              const len = Math.min(totalSamples - startIdx, Math.floor(sampleRate * 1.9));
+              const w = 2 * Math.PI * freq / sampleRate;
+              const attack = Math.floor(0.01 * sampleRate);
+              for (let n = 0; n < len; n++) {
+                const t = n / sampleRate;
+                const env = (n < attack ? n / attack : 1.0) * Math.exp(-t * decayRate);
+                const wave =
+                  0.72 * Math.sin(w * n) +
+                  0.22 * Math.sin(2 * w * n) * Math.exp(-t * 5.0) +
+                  0.06 * Math.sin(3 * w * n) * Math.exp(-t * 8.0);
+                mix[startIdx + n] += wave * env * amp;
+              }
+            };
+
+            let cursorSec = 0.05;
+            for (let i = 0; i < this.notes.length; i++) {
+              const [midi, beats] = this.notes[i];
+              if (midi > 0) {
+                addBellSample(cursorSec, this.midiToFreq(midi), 0.34, 3.2);
+                if (i % 3 === 0) {
+                  const bass = this.chords[(i / 3 | 0) % this.chords.length];
+                  addBellSample(cursorSec, this.midiToFreq(bass), 0.14, 2.2);
+                }
+              }
+              cursorSec += beats * beatSec;
+            }
+
+            // Encode 16-bit mono PCM WAV
+            const dataBytes = totalSamples * 2;
+            const buffer = new ArrayBuffer(44 + dataBytes);
+            const view = new DataView(buffer);
+            const writeStr = (offset, str) => {
+              for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+            };
+            writeStr(0, "RIFF");
+            view.setUint32(4, 36 + dataBytes, true);
+            writeStr(8, "WAVE");
+            writeStr(12, "fmt ");
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true); // PCM
+            view.setUint16(22, 1, true); // Mono
+            view.setUint32(24, sampleRate, true);
+            view.setUint32(28, sampleRate * 2, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeStr(36, "data");
+            view.setUint32(40, dataBytes, true);
+
+            let offset = 44;
+            for (let i = 0; i < totalSamples; i++) {
+              const s = Math.tanh(mix[i]);
+              view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+              offset += 2;
+            }
+
+            const blob = new Blob([buffer], { type: "audio/wav" });
+            this.wavUrl = URL.createObjectURL(blob);
+            const audio = new Audio(this.wavUrl);
+            audio.loop = true;
+            audio.preload = "auto";
+            audio.volume = 0.85;
+            audio.setAttribute("playsinline", "");
+            audio.setAttribute("webkit-playsinline", "");
+            this.audio = audio;
+          } catch (err) {
+            console.warn("WAV audio init failed, using WebAudio fallback:", err);
+          }
+          return this.audio;
+        }
+
         ensureContext() {
           if (!this.ctx) {
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
             if (!AudioCtx) return false;
             this.ctx = new AudioCtx();
           }
-          if (this.ctx.state === "suspended") {
-            this.ctx.resume();
+          if (this.ctx.state === "suspended" || this.ctx.state === "interrupted") {
+            this.ctx.resume().catch(() => {});
           }
+          // Trigger tiny silent buffer synchronously inside gesture to unlock iOS/WeChat AudioContext
+          try {
+            const buf = this.ctx.createBuffer(1, 1, 22050);
+            const src = this.ctx.createBufferSource();
+            src.buffer = buf;
+            src.connect(this.ctx.destination);
+            src.start(0);
+          } catch {}
           return true;
-        }
-
-        midiToFreq(midi) {
-          return 440 * Math.pow(2, (midi - 69) / 12);
         }
 
         playBell(freq, duration, volume = 0.11) {
           if (!this.ctx || freq <= 0) return;
           const now = this.ctx.currentTime;
 
-          // Fundamental + bell overtone
           const osc1 = this.ctx.createOscillator();
           const osc2 = this.ctx.createOscillator();
           const gain = this.ctx.createGain();
@@ -902,7 +998,7 @@
         }
 
         scheduleNext() {
-          if (!this.playing) return;
+          if (!this.playing || !this.useWebAudioFallback) return;
           const [midi, beats] = this.notes[this.step % this.notes.length];
           const beatSec = 0.42;
           const dur = beats * beatSec;
@@ -920,17 +1016,41 @@
         }
 
         start() {
-          if (!this.ensureContext()) return;
           if (this.playing) return;
           this.playing = true;
           btnMusic.classList.add("active");
           btnMusic.textContent = "🎶";
-          this.scheduleNext();
+
+          const audio = this.prepareAudioElement();
+          if (audio) {
+            this.useWebAudioFallback = false;
+            const playPromise = audio.play();
+            if (playPromise && typeof playPromise.catch === "function") {
+              playPromise.catch(() => {
+                // Fallback to WebAudio if <audio> play was blocked
+                if (!this.playing) return;
+                if (this.ensureContext()) {
+                  this.useWebAudioFallback = true;
+                  this.scheduleNext();
+                } else {
+                  this.stop();
+                  showToast("请再轻点左上角 🎵 开启圣诞音乐");
+                }
+              });
+            }
+          } else if (this.ensureContext()) {
+            this.useWebAudioFallback = true;
+            this.scheduleNext();
+          }
         }
 
         stop() {
           this.playing = false;
+          this.useWebAudioFallback = false;
           clearTimeout(this.timer);
+          if (this.audio) {
+            this.audio.pause();
+          }
           btnMusic.classList.remove("active");
           btnMusic.textContent = "🎵";
         }
@@ -942,6 +1062,15 @@
       }
 
       const musicBox = new ChristmasMusicBox();
+      // Pre-build WAV buffer right after load so play() runs instantaneously inside click
+      setTimeout(() => musicBox.prepareAudioElement(), 120);
+      // Support WeChat JS Bridge unlock if user already opened the card
+      document.addEventListener("WeixinJSBridgeReady", () => {
+        musicBox.prepareAudioElement();
+        if (cardOpened && musicBox.playing && musicBox.audio && musicBox.audio.paused) {
+          musicBox.audio.play().catch(() => {});
+        }
+      }, false);
 
       /* =====================================================================
          4. CUSTOM 3D WEBGL PARTICLE ENGINE (NO EXTERNAL DEPENDENCIES)
